@@ -2,7 +2,6 @@ package com.piggyhand.fish.task;
 
 import android.app.Application;
 import android.content.Context;
-import android.content.Intent;
 
 import com.piggyhand.fish.config.ConfigManager;
 import com.piggyhand.fish.core.RhFileLog;
@@ -50,17 +49,24 @@ public final class RhCashSignTask {
     static final String API_AWARD = "mtop.taobao.pentaprism.scene.award";
     static final String API_MAIN = "mtop.idle.play.signin.cash.main";
     static final String API_OPEN = "mtop.idle.play.signin.cash.open";
-    /** 广告任务：ad.query 由闲鱼自己的商城页发（拿 token），ad.event.push 由我们补 */
+    /** 广告任务：ad.query 取一次性 token → event.query 预检 → event.push 上报，全程协议，不起页面 */
     static final String API_AD_QUERY = "mtop.taobao.idle.play.ad.query";
     static final String API_AD_PUSH = "mtop.taobao.idle.play.ad.event.push";
+    static final String API_AD_EVENT_QUERY = "mtop.taobao.idle.play.ad.event.query";
 
     /** 开红包单轮上限：redEnvNum 异常大时防死循环（正常十几到几十） */
     private static final int OPEN_MAX = 120;
     /** 单接口等待上限 */
     private static final long T_QUERY = 9000L;
     private static final long T_ACTION = 9000L;
-    /** 等商城页自己发 ad.query（观察值 1~3s，给到 12s 防慢网） */
-    private static final long T_AD_WAIT = 12000L;
+    /**
+     * 电商任务 push 后的翻转等待：scene.query 的状态从 ACCEPTED 变 AWARDING 不是同步的。
+     * 现场观察 2~8s，给到 15s；超时按「已上报、下轮再收」处理，不算失败。
+     */
+    private static final long AD_TURN_WAIT = 15000L;
+    /** 电商任务 push 重试：服务端 token 有「先失败后成功」的时序窗口，30s 后才认账（日志实证） */
+    private static final int AD_PUSH_TRIES = 4;
+    private static final long AD_PUSH_GAP = 30000L;
     /** 商城停留秒数上下限：rewardDuration 由回包给（15/20），夹在区间内防脏值 */
     private static final int AD_BROWSE_MIN = 12;
     private static final int AD_BROWSE_MAX = 32;
@@ -345,14 +351,26 @@ public final class RhCashSignTask {
                     // 广告类任务：trigger 恒被 REQUEST_SOURCE_REJECT 拒，只能走 ad.event.push
                     String e = adComplete(ctx, spec);
                     if (e != null) return e;
-                    sleep(1200L + RND.nextInt(600));
-                    JSONObject t2 = findTask(ctx, scene, p.optString("deliveryId", ""));
+                    // push 只是把「完成事件」交给服务端，任务状态不是同步翻转的，必须轮询确认
+                    JSONObject t2 = waitAdVerdict(ctx, scene,
+                            p.optString("deliveryId", ""), AD_TURN_WAIT);
+                    String st2 = t2 == null ? "" : t2.optString("status", "");
                     if (t2 != null) {
                         JSONObject np = t2.optJSONObject("taskParams");
                         if (np != null) p = np;
-                        status = t2.optString("status", "AWARDING");
+                    }
+                    if ("AWARDING".equals(st2)) {
+                        status = st2;
+                    } else if ("COMPLETE".equals(st2)) {
+                        // 服务端直接给了完成态（单次任务常见），没有可领的奖励
+                        return "OK 已完成（上报直通）";
                     } else {
-                        status = "AWARDING";
+                        // 状态没翻转：先试一次领奖（服务端可能已按 push 置为可领，query 只是滞后），
+                        // 领不到才算跳过——不按失败记，避免下一轮对同一 token 重打
+                        String aw = awardQuiet(ctx, p, scene);
+                        if (aw != null) return aw;
+                        return "SKIP 上报已发，状态未翻转（"
+                                + (st2.length() == 0 ? "未知" : st2) + "）";
                     }
                 } else {
                     // trigger 只认三字段：带 fromToken/samplingRate 会被服务端按参数非法拒
@@ -398,15 +416,40 @@ public final class RhCashSignTask {
         }
     }
 
+    /**
+     * 兜底领奖：状态轮询超时后仍试一次 scene.award。
+     * 领到返回 "OK 红包+N个"，没领到返回 null（由调用方按 SKIP 记，不当失败）。
+     */
+    private static String awardQuiet(Context ctx, JSONObject p, String scene) {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("sceneId", p.optString("sceneId", scene));
+            body.put("deliveryId", p.optString("deliveryId", ""));
+            body.put("implId", p.optString("implId", ""));
+            body.put("awardIndex", p.optString("awardIndex", "1"));
+            JSONObject r = call(ctx, API_AWARD, body.toString(), T_ACTION);
+            String e = errOf(r);
+            if ("success".equals(e) || errMsgOf(r).indexOf("AWARD_REPEAT") >= 0) {
+                return "OK 红包+" + awardCount(r) + "个";
+            }
+        } catch (Throwable t) {
+            log("[cashsign] awardQuiet err: " + t);
+        }
+        return null;
+    }
+
     /* ---------------- ①-b 广告类任务（视频 / 电商商城） ---------------- */
 
     /**
      * 广告任务完成上报。两类，判据全在 assets.action 里：
      *  ① 视频类：action 内嵌 adEventPush（%7B...%7D），原样 push 即可，countdown 是契约字段；
-     *  ② 电商商城类：action 只有 adPositionCode/scenarioId/sourceType，token 必须由闲鱼自己的
-     *     CsjMallActivity 发 ad.query 领取——协议直发的 token 一律 FAIL_BIZ_SERVER_ERROR
-     *     （服务端校验广告曝光会话）。所以这里先起 activity，再从响应落盘里取它的 token，
-     *     等 rewardDuration 秒后补 push。
+     *  ② 电商商城类：action 只有 adPositionCode/scenarioId/sourceType，token 由 ad.query 现取，
+     *     等够 rewardDuration → event.query 预检 → event.push 上报。
+     *
+     * 电商这条线全程协议，不拉起任何页面：拉起 fleamarket://showAds 会落到「闲鱼已是最新版」
+     * 兜底页 / H5 浏览页，就是用户反馈的自动跳转。ad.query 直发的 token 服务端认，
+     * 只是「首次 push 早于对账窗口会回 FAIL_BIZ_SERVER_ERROR，30s 后同一 token 再推即成功」
+     * （2026-11-29 米9 日志：10:04:51 失败 → 10:05:21 成功），所以必须带延时重试。
      *
      * @return null 成功；非 null 为失败文案
      */
@@ -414,146 +457,179 @@ public final class RhCashSignTask {
         if (spec.inlinePush != null) {
             JSONObject r = call(ctx, API_AD_PUSH, spec.inlinePush.toString(), T_ACTION);
             String e = errOf(r);
-            // 已到上限/重复上报 = 服务端已认账（商城页自己的 reporter 可能刚推过），不算失败
+            // 已到上限/重复上报 = 服务端已认账，不算失败
             if (!"success".equals(e) && !alreadyCounted(e)) return "视频上报失败 " + e;
             return null;
         }
-        long t0 = System.currentTimeMillis();
-        if (!launchAds(ctx, spec.action)) return "商城页未拉起（需前台）";
-        JSONObject push = waitMallPush(spec.code, t0);
-        if (push == null) return "商城未取到 token（未曝光）";
-        int dur = push.optInt("_dur", 20);
-        if (dur < AD_BROWSE_MIN) dur = AD_BROWSE_MIN;
-        if (dur > AD_BROWSE_MAX) dur = AD_BROWSE_MAX;
-        // 停留时长是服务端校验项（rewardDuration），少一秒都可能被判未浏览
-        sleep(dur * 1000L + 1500L + RND.nextInt(800));
-        push.remove("_dur");
-        JSONObject r = call(ctx, API_AD_PUSH, push.toString(), T_ACTION);
-        String e = errOf(r);
-        if (!"success".equals(e) && !alreadyCounted(e)) {
-            return "商城上报失败 " + e + " " + errMsgOf(r);
-        }
-        return null;
+        return ecMallPure(ctx, spec);
     }
 
     /**
-     * 起商城页。Deep link 直接 startActivity 落不到 CsjMallActivity：
-     * 该 Activity 需要 extra fmfa_csj_mall_session_key，而会话（含 ad.query 发 token）
-     * 是闲鱼路由拦截器建的。所以先调 AdsUtil.interceptRouterShowAds 走它自己的路由，
-     * 失败再退回 deep link。
+     * 电商商城类：纯协议闭环。
+     *   ad.query(code, extra{scenarioId,sourceType}) → 取一次性 token
+     *   → 已 used 则重取一把（当日额度耗尽时第二次仍 used，直接放弃）
+     *   → 等 rewardDuration 秒（少一秒都会被判未浏览）
+     *   → event.query 预检（只记录，不拦）
+     *   → event.push 四字段，失败按 30s 间隔重试，最多 AD_PUSH_TRIES 发
+     *
+     * 只发四字段：adPositionCode / eventType / token / implId。多带 countdown、duration
+     * 会被服务端当参数非法直接 FAIL_BIZ_SERVER_ERROR。
      */
-    private static boolean launchAds(Context ctx, String action) {
-        // 路由拦截器只认 Activity 上下文（内部先做 instance-of Activity 判定），拿到才调得动
-        final android.app.Activity act = com.piggyhand.fish.core.RhTopActivity.get();
-        if (act != null) {
-            // 它内部 new Handler()：必须在有 Looper 的线程（主线程）调用，否则直接抛
-            final boolean[] ok = new boolean[]{false};
-            final java.util.concurrent.CountDownLatch latch =
-                    new java.util.concurrent.CountDownLatch(1);
-            Runnable call = new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        ClassLoader cl = act.getClassLoader();
-                        Class<?> util = Class.forName("com.taobao.idlefish.ads.util.AdsUtil", false, cl);
-                        Class<?> dlg = Class.forName("com.taobao.idlefish.protocol.ui.ILoadingDialog",
-                                false, cl);
-                        Class<?> cb = Class.forName(
-                                "com.taobao.idlefish.ads.util.AdsUtil$InterceptShowAdsCallback", false, cl);
-                        java.lang.reflect.Method m = util.getMethod("interceptRouterShowAds",
-                                Context.class, String.class, dlg, cb);
-                        Object r = m.invoke(null, act, action, null, null);
-                        log("[cashsign] interceptRouterShowAds -> " + r);
-                        ok[0] = Boolean.TRUE.equals(r);
-                    } catch (Throwable t) {
-                        Throwable c = t.getCause() != null ? t.getCause() : t;
-                        log("[cashsign] interceptRouterShowAds fail: " + c);
-                    } finally {
-                        latch.countDown();
-                    }
-                }
-            };
-            try {
-                if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
-                    call.run();
-                } else {
-                    new android.os.Handler(android.os.Looper.getMainLooper()).post(call);
-                    latch.await(6, java.util.concurrent.TimeUnit.SECONDS);
-                }
-            } catch (Throwable t) {
-                log("[cashsign] router post fail: " + t);
+    private static String ecMallPure(Context ctx, AdSpec spec) {
+        JSONObject push = null;
+        int dur = 20;
+        String lastQ = "";
+        // 最多换两把 token：第一把可能已被页面/上一轮消费
+        for (int i = 0; i < 2; i++) {
+            JSONObject qo = adQuery(ctx, spec);
+            lastQ = briefRet(qo);
+            if (qo == null || !"success".equals(errOf(qo))) {
+                return "商城 ad.query " + (lastQ.length() == 0 ? errOf(qo) : lastQ);
             }
-            if (ok[0]) return true;
-        } else {
-            log("[cashsign] no top activity, skip router");
+            push = pickPush(qo, spec.code);
+            if (push == null) return "商城 ad.query 未下发 token（" + lastQ + "）";
+            dur = push.optInt("_dur", 20);
+            push.remove("_dur");
+            if (dur < AD_BROWSE_MIN) dur = AD_BROWSE_MIN;
+            if (dur > AD_BROWSE_MAX) dur = AD_BROWSE_MAX;
+            String token = push.optString("token", "");
+            if (!eventUsed(ctx, push)) {
+                if (isTokenUsed(token)) {
+                    log("[cashsign] 商城 token 重复下发 " + maskToken(token) + "，重取");
+                    push = null;
+                    sleep(1200L + RND.nextInt(600));
+                    continue;
+                }
+                break;
+            }
+            // used=true：这把 token 已经用掉了（可能是页面自己推过），换一把再来
+            log("[cashsign] 商城 token 已消费 " + maskToken(token) + "，重取");
+            markTokenUsed(token);
+            push = null;
+            sleep(1500L + RND.nextInt(800));
         }
+        if (push == null) return "商城 token 当日已消费";
+        markTokenUsed(push.optString("token", ""));
+
+        // 停留时长是服务端校验项（rewardDuration），少一秒都可能被判未浏览
+        sleep(dur * 1000L + 2000L + RND.nextInt(800));
+
+        String last = "";
+        for (int i = 0; i < AD_PUSH_TRIES; i++) {
+            JSONObject r = call(ctx, API_AD_PUSH, push.toString(), T_ACTION);
+            String e = errOf(r);
+            String em = errMsgOf(r);
+            last = e + (em.length() == 0 ? "" : " " + em);
+            if ("success".equals(e) || alreadyCounted(e)) return null;
+            // 下列错误重推同一 token 也没用，早退省时间也省风控计数
+            if (e.indexOf("TOKEN") >= 0 || e.indexOf("PARAM") >= 0
+                    || e.indexOf("SIGN") >= 0) {
+                return "商城上报失败 " + last;
+            }
+            if (i == AD_PUSH_TRIES - 1) break;
+            sleep(AD_PUSH_GAP);
+        }
+        return "商城上报失败 " + last;
+    }
+
+    /** ad.query：code + extra{scenarioId,sourceType}，extra 必须是字符串化的 JSON */
+    private static JSONObject adQuery(Context ctx, AdSpec spec) {
         try {
-            Intent it = Intent.parseUri(action, Intent.URI_INTENT_SCHEME);
-            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(it);
-            return true;
+            JSONObject extra = new JSONObject();
+            extra.put("scenarioId", spec.scenarioId == null ? "" : spec.scenarioId);
+            extra.put("sourceType", spec.sourceType == null ? "FEEDS_SLOT" : spec.sourceType);
+            JSONObject body = new JSONObject();
+            body.put("code", spec.code);
+            body.put("extra", extra.toString());
+            return call(ctx, API_AD_QUERY, body.toString(), T_ACTION);
         } catch (Throwable t) {
-            log("[cashsign] launchAds fail: " + t);
+            log("[cashsign] ad.query err: " + t);
+            return null;
+        }
+    }
+
+    /** event.query 预检：data.used=true 说明这把 token 已被上报过 */
+    private static boolean eventUsed(Context ctx, JSONObject push) {
+        try {
+            JSONObject body = new JSONObject();
+            body.put("adPositionCode", push.optString("adPositionCode", ""));
+            body.put("eventType", push.optString("eventType", "award"));
+            body.put("token", push.optString("token", ""));
+            body.put("implId", push.optString("implId", ""));
+            JSONObject r = call(ctx, API_AD_EVENT_QUERY, body.toString(), T_ACTION);
+            JSONObject d = r == null ? null : r.optJSONObject("data");
+            return d != null && "true".equalsIgnoreCase(d.optString("used", ""));
+        } catch (Throwable t) {
             return false;
         }
     }
 
     /**
-     * 等商城 activity 自己写出的 ad.query 响应，取走其中的 adEventPush（含一次性 token）。
-     * 只认 since 之后落盘的文件，避免拿到上一个任务的 token。
+     * 轮询 scene.query 直到该任务脱离 ACCEPTED（或超时），返回最新任务对象。
+     * 广告上报的状态翻转不是同步的，直接拿 query 结果当判据会把刚推成功的任务误判成失败。
      */
-    private static JSONObject waitMallPush(String code, long since) {
-        long end = System.currentTimeMillis() + T_AD_WAIT;
+    private static JSONObject waitAdVerdict(Context ctx, String scene, String deliveryId,
+                                           long waitMs) {
+        long end = System.currentTimeMillis() + waitMs;
+        JSONObject last = null;
         while (System.currentTimeMillis() < end) {
-            try {
-                if (com.piggyhand.fish.hook.FishMtopHook.respStamp(API_AD_QUERY) >= since - 1500L) {
-                    String body = com.piggyhand.fish.hook.FishMtopHook.readRespText(API_AD_QUERY);
-                    JSONObject o = body == null ? null : new JSONObject(body);
-                    JSONObject pb = pickPush(o, code);
-                    if (pb != null) return pb;
-                }
-            } catch (Throwable ignored) {
-            }
-            sleep(400);
+            sleep(1500L + RND.nextInt(600));
+            JSONObject t = findTask(ctx, scene, deliveryId);
+            if (t == null) continue;
+            last = t;
+            String st = t.optString("status", "");
+            if (!"ACCEPTED".equals(st) && !"INIT".equals(st)) return t;
         }
-        return null;
+        return last;
     }
 
-    /** 从 ad.query 回包挑出 adPositionCode 匹配的那条 adEventPush，附 _dur（停留秒数） */
+    /**
+     * 从 ad.query 回包挑出 adPositionCode 匹配的那条 adEventPush，附 _dur（停留秒数）。
+     * token 可能在两个位置：attributes.taskConfig.<块>.adEventPush 里（完整四字段），
+     * 或直接平铺在 data.token/data.implId（老版本回包）。两路都认。
+     */
     private static JSONObject pickPush(JSONObject resp, String code) {
         try {
             JSONObject d = resp == null ? null : resp.optJSONObject("data");
             if (d == null) return null;
             String attrs = d.optString("attributes", "");
-            if (attrs.length() == 0) return null;
-            JSONObject a = new JSONObject(attrs);
-            JSONObject tc = a.optJSONObject("taskConfig");
-            if (tc == null) return null;
-            Iterator<String> it = tc.keys();
-            while (it.hasNext()) {
-                JSONObject blk = tc.optJSONObject(it.next());
-                if (blk == null) continue;
-                JSONObject pb = blk.optJSONObject("adEventPush");
-                if (pb == null) continue;
-                if (!code.equals(pb.optString("adPositionCode", ""))) continue;
-                String token = pb.optString("token", "");
-                if (token.length() == 0) continue;
-                // 一次性 token：已经被本进程推过的跳过，继续等商城页新的 ad.query
-                if (isTokenUsed(token)) continue;
-                markTokenUsed(token);
-                // 服务端只认四字段：adPositionCode / eventType / token / implId
-                JSONObject out = new JSONObject();
-                out.put("adPositionCode", pb.optString("adPositionCode", ""));
-                out.put("eventType", pb.optString("eventType", "award"));
-                out.put("token", token);
-                out.put("implId", pb.optString("implId", ""));
-                out.put("_dur", blk.optInt("rewardDuration", 20));
-                return out;
+            if (attrs.length() > 0) {
+                JSONObject a = new JSONObject(attrs);
+                JSONObject tc = a.optJSONObject("taskConfig");
+                Iterator<String> it = tc == null ? null : tc.keys();
+                while (it != null && it.hasNext()) {
+                    JSONObject blk = tc.optJSONObject(it.next());
+                    JSONObject pb = blk == null ? null : blk.optJSONObject("adEventPush");
+                    if (pb == null) continue;
+                    if (code.length() > 0 && !code.equals(pb.optString("adPositionCode", ""))) {
+                        continue;
+                    }
+                    String token = pb.optString("token", "");
+                    if (token.length() == 0) continue;
+                    return pushBody(pb, token, blk.optInt("rewardDuration", 20));
+                }
+            }
+            String token = d.optString("token", "");
+            if (token.length() > 0) {
+                JSONObject pb = d.optJSONObject("adEventPush");
+                return pushBody(pb == null ? d : pb, token, d.optInt("rewardDuration", 20));
             }
         } catch (Throwable ignored) {
         }
         return null;
     }
+
+    /** 只保留服务端认的四字段，附本地 _dur（调用方用完即删，不上报） */
+    private static JSONObject pushBody(JSONObject src, String token, int dur) throws Exception {
+        JSONObject out = new JSONObject();
+        out.put("adPositionCode", src.optString("adPositionCode", ""));
+        out.put("eventType", src.optString("eventType", "award"));
+        out.put("token", token);
+        out.put("implId", src.optString("implId", ""));
+        out.put("_dur", dur);
+        return out;
+    }
+
 
     /** 上报返回这些错说明服务端已经记过这笔：商城页自身的 reporter / 上一次重试 */
     private static boolean alreadyCounted(String err) {
@@ -563,6 +639,13 @@ public final class RhCashSignTask {
 
     private static synchronized boolean isTokenUsed(String token) {
         return USED_TOKENS.contains(token);
+    }
+
+    /** token 是一次的会话凭据：日志里只留头 4 位 + 长度，完整值不落盘 */
+    private static String maskToken(String token) {
+        if (token == null) return "null";
+        if (token.length() <= 4) return "***(" + token.length() + ")";
+        return token.substring(0, 4) + "***(" + token.length() + ")";
     }
 
     /** 记一笔已消费 token，超出上限丢最旧的（任务量一天十几条，64 足够覆盖一轮） */
@@ -613,10 +696,15 @@ public final class RhCashSignTask {
         return m;
     }
 
-    /** 广告任务规格：视频类带 inlinePush；商城类带 code + action */
+    /**
+     * 广告任务规格：视频类带 inlinePush；商城类带 code + scenarioId + sourceType。
+     * 判据只看 action 里的 adType：rewardVideo/内嵌 adEventPush 走视频线，ecMall 走 ad.query 线。
+     * 不含 showAds 的 action（h5 页、签到等）不是广告任务，返回 null 由 trigger 线处理。
+     */
     private static final class AdSpec {
         String code;
-        String action;
+        String scenarioId;
+        String sourceType;
         JSONObject inlinePush;
 
         static AdSpec parse(JSONObject task) {
@@ -626,7 +714,6 @@ public final class RhCashSignTask {
                 if (action.indexOf("showAds") < 0) return null;
                 Map<String, String> q = parseAction(action);
                 AdSpec s = new AdSpec();
-                s.action = action;
                 String inline = q.get("adEventPush");
                 if (inline != null && inline.length() > 0) {
                     s.inlinePush = new JSONObject(inline); // 视频类：countdown 是契约字段，原样带上
@@ -635,6 +722,8 @@ public final class RhCashSignTask {
                 String code = q.get("adPositionCode");
                 if (code == null || code.length() == 0) return null;
                 s.code = code;
+                s.scenarioId = q.get("scenarioId");
+                s.sourceType = q.get("sourceType");
                 return s;
             } catch (Throwable t) {
                 return null;
