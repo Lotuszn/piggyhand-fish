@@ -42,9 +42,9 @@ import org.json.JSONObject;
  */
 public final class RhCoinTask {
    static final String API_CH_QUERY = "mtop.taobao.idle.mini.game.task.channel.query";
-   /* v1.5.2-fix：渠道任务上报走通用 complete（channel.complete 这个接口在服务端根本不存在，
-    * 2026-11-11 抓包实证 59 次成功调用全是 mtop.taobao.idle.mini.game.task.complete +
-    * progressValue/action+payload + 客户端自生成 UUID reportId） */
+   /* v1.5.2-fix：渠道任务上报走通用 complete（需 appkey + progressValue 或 action+payload，
+    * 客户端自生成 UUID reportId）。注意与 API_CH_CLICK_COMPLETE 区分：
+    * 后者是 channel_click 专用入口，只吃 {reportId, taskId}，不吃 appkey（2026-12-01 实证）。 */
    static final String API_CH_COMPLETE = "mtop.taobao.idle.mini.game.task.complete";
    /* v1.5.2-fix2：complete 前必须先打 detail.query，否则服务端认不出这个 taskId，
     * 直接回 TASK_NOT_FOUND::任务不存在或已失效（2026-11-11 实测：
@@ -56,6 +56,13 @@ public final class RhCoinTask {
     * ）所以 detail.query 不是只读探针，它同时是"本会话登记这个任务"的开关。 */
    static final String API_CH_DETAIL = "mtop.taobao.idle.mini.game.task.detail.query";
    static final String API_CH_REVISIT = "mtop.taobao.idle.mini.game.task.channel.revisit.complete";
+   /* v1.5.77（2026-12-01 真机实证）：channel_click「去闲鱼币频道逛一逛」的完成入口。
+    * App 点「去完成」那一刻由频道页 JSAPI 直接发出，先于 H5 首屏加载：
+    *   REQ  {reportId:"click-<ts>-<rand>", taskId:"1047273460"}   （无 appkey、无 taskScene）
+    *   RESP {completed:true, currentValue:1, targetValue:1, taskStatus:"AWARD"}
+    * 复打同一 taskId 回 idempotent:true，说明服务端按 taskId 幂等，可安全重发。
+    * 与 API_CH_COMPLETE（...task.complete，需 appkey+action/progressValue）是两条不同链路。 */
+   static final String API_CH_CLICK_COMPLETE = "mtop.taobao.idle.mini.game.task.channel.complete";
    static final String API_CH_AWARD = "mtop.taobao.idle.mini.game.task.award";
    /* 逛一逛（ecMall 广告位）三段式：查询发 token → 预检 → 推送 */
    static final String API_AD_QUERY = "mtop.taobao.idle.play.ad.query";
@@ -204,245 +211,249 @@ public final class RhCoinTask {
       /* ---------- [2] 渠道任务 ---------- */
       int doneAward = 0;
       int failC = 0;
-      try {
-         JSONArray tasks = channelTasks(ctx);
-         if (tasks == null) {
-            rep.append("[2] 渠道清单拉取失败（3 轮重试）")
-               .append(Diag.tag(chqLastErr == null ? "无响应" : chqLastErr))
-               .append(" · 稍后点本行复扫\n");
-         } else {
-            int nAcc = 0;
-            int nAward = 0;
-            for (int i = 0; i < tasks.length(); i++) {
-               JSONObject t = tasks.optJSONObject(i);
-               if (t == null) continue;
-               String st = t.optString("taskStatus");
-               if ("ACCEPTED".equals(st)) nAcc++;
-               if ("AWARD".equals(st)) nAward++;
-            }
-            rep.append("[2] 渠道: 共 ").append(tasks.length())
-               .append(" 项 / ACCEPTED ").append(nAcc)
-               .append(" / AWARD ").append(nAward).append('\n');
-
-            for (int i = 0; i < tasks.length(); i++) {
-               JSONObject t = tasks.optJSONObject(i);
-               if (t == null) continue;
-               String tid = t.optString("taskId");
-               String st = t.optString("taskStatus");
-               String label = taskLabel(t);
-               if ("COMPLETE".equals(st)) continue; // 已收口
-               sleep(500L);
-
-               if ("AWARD".equals(st)) {
-                  // 待领奖：直接 task.award
-                  int got = awardChannel(ctx, tid);
-                  if (got >= 0) {
-                     doneAward++;
-                     earned += got;
-                     rep.append("    ✓ 领奖 ").append(label).append(" +").append(got).append(" 币\n");
-                  } else {
-                     failC++;
-                     rep.append("    ✗ 领奖失败 ").append(label).append('\n');
-                  }
-                  continue;
+      // 分层任务（taskProtocolVersion=2）每做完一层立即解锁下一层：
+      //   消了还想消/夜市消不停：消除20次(stage1) → 消除30次(stage2) → 玩1关(stage3)
+      // 单轮最多推进 3 层，每层结束重拉一次清单；本轮没有新增领奖就退出，不空转。
+      for (int pass = 0; pass < 3; pass++) {
+         int markBefore = doneAward;
+         try {
+            JSONArray tasks = channelTasks(ctx);
+            if (tasks == null) {
+               rep.append("[2] 渠道清单拉取失败（3 轮重试）")
+                  .append(Diag.tag(chqLastErr == null ? "无响应" : chqLastErr))
+                  .append(" · 稍后点本行复扫\n");
+            } else {
+               int nAcc = 0;
+               int nAward = 0;
+               for (int i = 0; i < tasks.length(); i++) {
+                  JSONObject t = tasks.optJSONObject(i);
+                  if (t == null) continue;
+                  String st = t.optString("taskStatus");
+                  if ("ACCEPTED".equals(st)) nAcc++;
+                  if ("AWARD".equals(st)) nAward++;
                }
+               rep.append("[2] 渠道: 共 ").append(tasks.length())
+                  .append(" 项 / ACCEPTED ").append(nAcc)
+                  .append(" / AWARD ").append(nAward).append('\n');
 
-      // ACCEPTED：先试协议 complete（channel_click 同款）
-      String jurl = t.optString("jumpUrl", "");
-      if (jurl.contains("showAds") && jurl.contains("adType=ecMall")) {
-         // 逛一逛类：走广告位协议（ad.query → 等浏览时长 → event.push），
-         // 不再 startActivity —— 拉起 fleamarket://showAds 会落到「闲鱼已是最新版」兜底页，
-         // 就是用户反馈的自动跳转（2026-11-11 现场取证）
-         int got = runEcMallAd(ctx, jurl, tid, label, rep);
-         if (got >= 0) {
-            doneAward++;
-            earned += got;
-         } else {
-            failC++;
-         }
-         continue;
-      }
-      if (jurl.contains("showAds") && jurl.contains("adType=rewardVideo")) {
-         // 激励视频：协议可通，不必真播 —— 见 runRewardVideoAd 的方法注释（2026-11-12 实证）
-         JSONObject gmv = t.optJSONObject("game");
-         // scene 必须先算：appkey 解析链的末级兜底要用它
-         String scv = t.optString("taskScene", "");
-         if (scv.length() == 0) scv = "GAME_CHANNEL";
-         String akv = resolveAppkey(t, gmv, tid, scv);
-         int got = runRewardVideoAd(ctx, jurl, tid, akv, scv, label, rep);
-         if (got >= 0) {
-            doneAward++;
-            earned += got;
-         } else {
-            failC++;
-         }
-         continue;
-      }
+               for (int i = 0; i < tasks.length(); i++) {
+                  JSONObject t = tasks.optJSONObject(i);
+                  if (t == null) continue;
+                  String tid = t.optString("taskId");
+                  String st = t.optString("taskStatus");
+                  String label = taskLabel(t);
+                  if ("COMPLETE".equals(st)) continue; // 已收口
+                  sleep(500L);
 
-               try {
-                  // v1.5.2-fix2：按 2026-11-11 实证格式构造上报体
-                  //   level/visit 类 → progressValue=<taskValue>
-                  //   action 类     → action=<taskAction> + payload={"value":<taskValue>}
-                  //   reportId 客户端自生成 UUID 即可（服务端只做幂等去重）
-                  //   taskScene 必须带（值取任务自身的 taskScene，缺省 GAME_CHANNEL）——
-                  //   少了它服务端按默认场景找 taskId，找不到就 TASK_NOT_FOUND。
-                  JSONObject gm = t.optJSONObject("game");
-                  String scene = t.optString("taskScene", "");
-                  if (scene.length() == 0) scene = "GAME_CHANNEL";
-                  String appkey = resolveAppkey(t, gm, tid, scene);
-                  String ttype = t.optString("taskType", "");
-
-                  // v1.5.6-fix（2026-11-16 真机实证）：channel_click 类（去闲鱼币频道逛一逛）
-                  // 任务项不带 appkey 字段，detail.query / complete 双双报
-                  // FAIL_SYS_BIZPARAM_MISSED::缺少业务参数appkey（rh_resp_4bad88a1 / ec43db45 实录）。
-                  // 而 App 自身对入口类任务的上报走 channel.revisit.complete，只带
-                  // {reportId, sourceId:"zhurukou"} 即 SUCCESS（16:09:36 旁档实录，无 appkey）。
-                  // 所以 channel_click 先按 App 样本最小化打 revisit（两个 sourceId 各一发），
-                  // 命中即领奖；两发都不认再落回原 complete 链留证。
-                  if ("channel_click".equals(ttype)) {
-                     // sourceId 语义必须与真实入口一致才翻转任务状态：revisit 回 SUCCESS≠推进——
-                     // 2026-11-16 实证 TASK_RECOMMEND 连发两轮 result:true 但任务仍 ACCEPTED
-                     // （11-11 桌面快捷方式任务同坑：换 sourceId 立刻转 AWARD）。
-                     // 所以每发后复核 taskStatus，翻 AWARD/COMPLETE 才算命中；zhurukou（主入口）
-                     // 放首位——App 16:09:36 对频道入口类任务亲证用的就是它。
-                     String[] srcs = {"zhurukou", "TASK_RECOMMEND", "desktop_shortcut"};
-                     boolean revisitOk = false;
-                     for (String src : srcs) {
-                        JSONObject rb = new JSONObject();
-                        rb.put("reportId", rid("revisit"));
-                        rb.put("sourceId", src);
-                        JSONObject ro = parse(RhPondTask.callAndWait(ctx, API_CH_REVISIT, "1.0", rb.toString(), "chr", 6000L));
-                        boolean ok = ro != null && hasSuccess(ro);
-                        rep.append("    · ").append(label).append(" revisit(").append(src).append(") → ")
-                           .append(briefRet(ro)).append('\n');
-                        if (ok) {
-                           sleep(1200L);
-                           String st2 = channelTaskStatus(ctx, tid);
-                           if ("AWARD".equals(st2) || "COMPLETE".equals(st2)) {
-                              revisitOk = true;
-                              rep.append("    · ").append(label).append(" 已推进（status=").append(st2).append("）\n");
-                              break;
-                           }
-                        }
-                        sleep(800L);
-                     }
-                     if (revisitOk) {
-                        sleep(800L);
-                        int got = awardChannel(ctx, tid, appkey, scene);
-                        if (got >= 0) {
-                           doneAward++;
-                           earned += got;
-                           rep.append("    ✓ 频道任务+领奖 ").append(label).append(" +").append(got).append(" 币\n");
-                        } else {
-                           rep.append("    · revisit 成功 ").append(label).append("，领奖未发放（复扫再收）\n");
-                        }
-                        sleep(700L);
-                        continue;
-                     }
-                     // revisit 三连都 SUCCESS 但不推进（只翻 channel_revisit 类）→
-                     // 走 WebView 真实上下文链（CLK 埋点在 goldlog 通道，协议直调覆盖不了）
-                     int wvgot = runWebViewChannelClick(ctx, t, tid, label, rep);
-                     if (wvgot >= 0) {
-                        doneAward++;
-                        earned += wvgot;
-                        rep.append("    ✓ WebView链 ").append(label).append(" +").append(wvgot).append(" 币\n");
-                        sleep(700L);
-                        continue;
-                     }
-                     if (wvgot == -2) {
-                        // CLK 已发、服务端配对判定中：等复扫收口，不落 complete 链
-                        sleep(700L);
-                        continue;
-                     }
-                     // -1（WebView 链不可用/未推进）：不 continue，落回 complete 链（万一服务端已放开 appkey 校验）
-                  }
-
-                  // 前置登记：detail.query 带 appkey+taskScene 返回 SUCCESS/ACCEPTED，
-                  // 之后 complete 才认这个 taskId。失败不阻断，继续按原流程试（部分场景无需登记）。
-                  JSONObject db = baseBody();
-                  db.put("taskId", tid);
-                  db.put("taskScene", scene);
-                  if (appkey.length() > 0) db.put("appkey", appkey);
-                  JSONObject dobj = parse(RhPondTask.callAndWait(ctx, API_CH_DETAIL, "1.0", db.toString(), "chd", 6000L));
-                  boolean registered = dobj != null && hasSuccess(dobj);
-                  if (!registered) {
-                     RhFileLog.write("[coin] detail " + tid + " " + briefRet(dobj));
-                  }
-
-                  JSONObject cb = baseBody();
-                  cb.put("taskId", tid);
-                  cb.put("taskScene", scene);
-                  cb.put("reportId", UUID.randomUUID().toString());
-                  if (appkey.length() > 0) cb.put("appkey", appkey);
-                  String taction = t.optString("taskAction", "");
-                  int tval = parseInt(t.optString("taskValue", "1"), 1);
-                  if ("action".equals(ttype) && taction.length() > 0) {
-                     cb.put("action", taction);
-                     cb.put("payload", "{\"value\":" + tval + "}");
-                  } else {
-                     cb.put("progressValue", tval);
-                  }
-                  JSONObject co = parse(RhPondTask.callAndWait(ctx, API_CH_COMPLETE, "1.0", cb.toString(), "chc", 6000L));
-                  boolean doneFlag = co != null && hasSuccess(co)
-                          && co.optJSONObject("data") != null
-                          && co.optJSONObject("data").optBoolean("completed", false);
-                  if (doneFlag) {
-                     int got = awardChannel(ctx, tid, appkey, scene);
+                  if ("AWARD".equals(st)) {
+                     // 待领奖：带 activityId 的任务（分层任务 / channel_click）必须把
+                     // activityId + taskStage/taskPeriod 一起回传，否则服务端匹配不到同一条；
+                     // 其余任务保持原来的最小参数路径
+                     String sc0 = t.optString("taskScene", "");
+                     if (sc0.length() == 0) sc0 = "GAME_CHANNEL";
+                     int got = t.optString("activityId", "").length() > 0
+                             ? awardChannel(ctx, t, tid, appkeyOf(t), sc0)
+                             : awardChannel(ctx, tid);
                      if (got >= 0) {
                         doneAward++;
                         earned += got;
-                        rep.append("    ✓ 上报+领奖 ").append(label).append(" +").append(got).append(" 币\n");
+                        rep.append("    ✓ 领奖 ").append(label).append(" +").append(got).append(" 币\n");
                      } else {
-                        // complete 成功但 award 未发放（可能还在 ACCEPTED）：留给复扫
-                        rep.append("    · 上报成功 ").append(label).append("，领奖未发放（复扫再收）\n");
+                        failC++;
+                        rep.append("    ✗ 领奖失败 ").append(label).append('\n');
                      }
-                     sleep(700L);
                      continue;
                   }
 
-                  // 回退 revisit.complete（只对「再访/进店」类有意义，别类打了会污染 lastVisit）
-                  if ("channel_revisit".equals(ttype)) {
-                     // sourceId 决定服务端认定「从哪儿进来的」：
-                     //   desktop_shortcut 型任务必须报 desktop_shortcut，报 TASK_RECOMMEND 只会返回
-                     //   result:true 但任务仍停在 ACCEPTED（2026-11-11 实测：换 sourceId 后立刻转 AWARD）
-                     String src = "desktop_shortcut".equals(taction) ? "desktop_shortcut" : "TASK_RECOMMEND";
-                     JSONObject rb = baseBody();
-                     rb.put("taskId", tid);
-                     rb.put("taskScene", scene);
-                     rb.put("reportId", rid("revisit"));
-                     rb.put("sourceId", src);
-                     if (appkey.length() > 0) rb.put("appkey", appkey);
-                     JSONObject ro = parse(RhPondTask.callAndWait(ctx, API_CH_REVISIT, "1.0", rb.toString(), "chr", 6000L));
-                     if (ro != null && hasSuccess(ro)) {
-                        int got = awardChannel(ctx, tid, appkey, scene);
+         // ACCEPTED：先试协议 complete（channel_click 同款）
+         String jurl = t.optString("jumpUrl", "");
+         if (jurl.contains("showAds") && jurl.contains("adType=ecMall")) {
+            // 逛一逛类：走广告位协议（ad.query → 等浏览时长 → event.push），
+            // 不再 startActivity —— 拉起 fleamarket://showAds 会落到「闲鱼已是最新版」兜底页，
+            // 就是用户反馈的自动跳转（2026-11-11 现场取证）
+            int got = runEcMallAd(ctx, jurl, tid, label, rep);
+            if (got >= 0) {
+               doneAward++;
+               earned += got;
+            } else {
+               failC++;
+            }
+            continue;
+         }
+         if (jurl.contains("showAds") && jurl.contains("adType=rewardVideo")) {
+            // 激励视频：协议可通，不必真播 —— 见 runRewardVideoAd 的方法注释（2026-11-12 实证）
+            JSONObject gmv = t.optJSONObject("game");
+            // scene 必须先算：appkey 解析链的末级兜底要用它
+            String scv = t.optString("taskScene", "");
+            if (scv.length() == 0) scv = "GAME_CHANNEL";
+            String akv = resolveAppkey(t, gmv, tid, scv);
+            int got = runRewardVideoAd(ctx, jurl, tid, akv, scv, label, rep);
+            if (got >= 0) {
+               doneAward++;
+               earned += got;
+            } else {
+               failC++;
+            }
+            continue;
+         }
+
+                  try {
+                     // v1.5.2-fix2：按 2026-11-11 实证格式构造上报体
+                     //   level/visit 类 → progressValue=<taskValue>
+                     //   action 类     → action=<taskAction> + payload={"value":<taskValue>}
+                     //   reportId 客户端自生成 UUID 即可（服务端只做幂等去重）
+                     //   taskScene 必须带（值取任务自身的 taskScene，缺省 GAME_CHANNEL）——
+                     //   少了它服务端按默认场景找 taskId，找不到就 TASK_NOT_FOUND。
+                     JSONObject gm = t.optJSONObject("game");
+                     String scene = t.optString("taskScene", "");
+                     if (scene.length() == 0) scene = "GAME_CHANNEL";
+                     String appkey = resolveAppkey(t, gm, tid, scene);
+                     String ttype = t.optString("taskType", "");
+
+                     // v1.5.77（2026-12-01 真机实证，取代 v1.5.6 的 revisit/WebView 双链）：
+                     // channel_click（去闲鱼币频道逛一逛）的完成入口是
+                     //   mtop.taobao.idle.mini.game.task.channel.complete {reportId, taskId}
+                     // App 点「去完成」瞬间由频道页 JSAPI 发出（先于 H5 首屏），回包
+                     // completed=true / taskStatus=AWARD；不需要停留、不需要 CLK 埋点、不需要真实浏览。
+                     // 旧链实证无效：revisit{sourceId:zhurukou|TASK_RECOMMEND|desktop_shortcut|miniGame}
+                     // 一律回 result:true 但任务停在 ACCEPTED（2026-12-01 复测）。
+                     // 该接口不吃 appkey：任务项本身没有 appkey 字段，resolveAppkey 的渠道兜底
+                     // 会塞进一个不相干的 appkey，所以这里一律传空。
+                     if ("channel_click".equals(ttype)) {
+                        boolean clickOk = false;
+                        JSONObject cco = null;
+                        // 首发 + 一次幂等重发：首发可能已生效但回包超时/丢失，
+                        // 重发同一 taskId 服务端回 idempotent=true，同样按成功处理
+                        for (int attempt = 0; attempt < 2 && !clickOk; attempt++) {
+                           // 与 App 实发体逐字对齐：fishAdCode/gps + reportId + taskId（无 appkey）
+                           JSONObject cc = baseBody();
+                           cc.put("reportId", rid("click"));
+                           cc.put("taskId", tid);
+                           cco = parse(RhPondTask.callAndWait(ctx, API_CH_CLICK_COMPLETE, "1.0",
+                                                              cc.toString(), "chcc", 6000L));
+                           clickOk = cco != null && hasSuccess(cco)
+                                   && cco.optJSONObject("data") != null
+                                   && cco.optJSONObject("data").optBoolean("completed", false);
+                           rep.append("    · ").append(label).append(" channel.complete#")
+                              .append(attempt + 1).append(" → ").append(briefRet(cco)).append('\n');
+                           if (!clickOk) sleep(1200L);
+                        }
+                        if (clickOk) {
+                           sleep(600L);
+                           int got = awardChannel(ctx, t, tid, "", scene);
+                           if (got >= 0) {
+                              doneAward++;
+                              earned += got;
+                              rep.append("    ✓ 频道任务+领奖 ").append(label).append(" +").append(got).append(" 币\n");
+                           } else {
+                              // 已 AWARD 但领奖未发放：不重打 complete（避免无谓重发），
+                              // 任务已进 AWARD，下一轮复扫的 AWARD 分支会收口
+                              rep.append("    · ").append(label).append(" 已 AWARD，领奖未发放（复扫再收）\n");
+                           }
+                           sleep(700L);
+                           continue;
+                        }
+                        // 两发都不认：该任务没有 appkey，落 complete 链只会回
+                        // FAIL_SYS_BIZPARAM_MISSED::缺少业务参数appkey，直接记失败等复扫
+                        failC++;
+                        rep.append("    ✗ 频道任务未推进 ").append(label).append('\n');
+                        sleep(700L);
+                        continue;
+                     }
+
+                     // 前置登记：detail.query 带 appkey+taskScene 返回 SUCCESS/ACCEPTED，
+                     // 之后 complete 才认这个 taskId。失败不阻断，继续按原流程试（部分场景无需登记）。
+                     // v1.5.77：分层任务（taskStage/taskPeriod/taskBusinessDate/activityId）缺任一
+                     // 回 TASK_LAYER_UNAVAILABLE，copyLayer 统一补。
+                     JSONObject db = taskBody();
+                     db.put("taskId", tid);
+                     db.put("taskScene", scene);
+                     if (appkey.length() > 0) db.put("appkey", appkey);
+                     copyLayer(db, t);
+                     JSONObject dobj = parse(RhPondTask.callAndWait(ctx, API_CH_DETAIL, "1.0", db.toString(), "chd", 6000L));
+                     boolean registered = dobj != null && hasSuccess(dobj);
+                     if (!registered) {
+                        RhFileLog.write("[coin] detail " + tid + " " + briefRet(dobj));
+                     }
+
+                     JSONObject cb = taskBody();
+                     cb.put("taskId", tid);
+                     cb.put("taskScene", scene);
+                     cb.put("reportId", UUID.randomUUID().toString());
+                     if (appkey.length() > 0) cb.put("appkey", appkey);
+                     copyLayer(cb, t);
+                     String taction = t.optString("taskAction", "");
+                     int tval = parseInt(t.optString("taskValue", "1"), 1);
+                     if ("action".equals(ttype) && taction.length() > 0) {
+                        cb.put("action", taction);
+                        cb.put("payload", "{\"value\":" + tval + "}");
+                     } else {
+                        cb.put("progressValue", tval);
+                     }
+                     JSONObject co = parse(RhPondTask.callAndWait(ctx, API_CH_COMPLETE, "1.0", cb.toString(), "chc", 6000L));
+                     boolean doneFlag = co != null && hasSuccess(co)
+                             && co.optJSONObject("data") != null
+                             && co.optJSONObject("data").optBoolean("completed", false);
+                     if (doneFlag) {
+                        int got = awardChannel(ctx, t, tid, appkey, scene);
                         if (got >= 0) {
                            doneAward++;
                            earned += got;
-                           rep.append("    ✓ 再访(").append(src).append(")+领奖 ").append(label).append(" +").append(got).append(" 币\n");
+                           rep.append("    ✓ 上报+领奖 ").append(label).append(" +").append(got).append(" 币\n");
                         } else {
-                           rep.append("    · 再访成功 ").append(label).append("，领奖未发放（复扫再收）\n");
+                           // complete 成功但 award 未发放（可能还在 ACCEPTED）：留给复扫
+                           rep.append("    · 上报成功 ").append(label).append("，领奖未发放（复扫再收）\n");
                         }
                         sleep(700L);
                         continue;
                      }
+
+                     // 回退 revisit.complete（只对「再访/进店」类有意义，别类打了会污染 lastVisit）
+                     if ("channel_revisit".equals(ttype)) {
+                        // sourceId 决定服务端认定「从哪儿进来的」：
+                        //   desktop_shortcut 型任务必须报 desktop_shortcut，报 TASK_RECOMMEND 只会返回
+                        //   result:true 但任务仍停在 ACCEPTED（2026-11-11 实测：换 sourceId 后立刻转 AWARD）
+                        String src = "desktop_shortcut".equals(taction) ? "desktop_shortcut" : "TASK_RECOMMEND";
+                        JSONObject rb = baseBody();
+                        rb.put("taskId", tid);
+                        rb.put("taskScene", scene);
+                        rb.put("reportId", rid("revisit"));
+                        rb.put("sourceId", src);
+                        if (appkey.length() > 0) rb.put("appkey", appkey);
+                        JSONObject ro = parse(RhPondTask.callAndWait(ctx, API_CH_REVISIT, "1.0", rb.toString(), "chr", 6000L));
+                        if (ro != null && hasSuccess(ro)) {
+                           int got = awardChannel(ctx, tid, appkey, scene);
+                           if (got >= 0) {
+                              doneAward++;
+                              earned += got;
+                              rep.append("    ✓ 再访(").append(src).append(")+领奖 ").append(label).append(" +").append(got).append(" 币\n");
+                           } else {
+                              rep.append("    · 再访成功 ").append(label).append("，领奖未发放（复扫再收）\n");
+                           }
+                           sleep(700L);
+                           continue;
+                        }
+                     }
+
+                     // 协议全不通：只记账，不拉起页面（拉起即跳「闲鱼已是最新版」兜底页）
+                     failC++;
+                     rep.append("    ✗ 协议不通 ").append(label).append(' ').append(briefRet(co)).append('\n');
+                  } catch (Throwable tt) {
+                     failC++;
+                     rep.append("    ! 上报异常 ").append(label).append(' ').append(tt).append('\n');
                   }
-
-                  // 协议全不通：只记账，不拉起页面（拉起即跳「闲鱼已是最新版」兜底页）
-                  failC++;
-                  rep.append("    ✗ 协议不通 ").append(label).append(' ').append(briefRet(co)).append('\n');
-               } catch (Throwable tt) {
-                  failC++;
-                  rep.append("    ! 上报异常 ").append(label).append(' ').append(tt).append('\n');
                }
-            }
 
-            rep.append("[2] 小计: 领奖成功 ").append(doneAward)
-               .append(" / 失败 ").append(failC)
-               .append(" / 拉起页面 ").append(opened)
-               .append(" · 本轮 +").append(earned).append(" 游戏币\n");
+               rep.append("[2] 小计: 领奖成功 ").append(doneAward)
+                  .append(" / 失败 ").append(failC)
+                  .append(" / 拉起页面 ").append(opened)
+                  .append(" · 本轮 +").append(earned).append(" 游戏币\n");
+            }
+         } catch (Throwable t) {
+            rep.append("[2] 渠道异常 ").append(t).append('\n');
          }
-      } catch (Throwable t) {
-         rep.append("[2] 渠道异常 ").append(t).append('\n');
+         if (pass == 2 || doneAward == markBefore) break;
+         sleep(1500L);
       }
       sleep(1200L);
 
@@ -589,7 +600,7 @@ public final class RhCoinTask {
       chqLastErr = null;
       for (int round = 0; round < 3; round++) {
          if (round > 0) sleep(2000L);
-         String body = round >= 2 ? "{}" : baseBody().toString();
+         String body = round >= 2 ? "{}" : taskBody().toString();
          JSONObject o = parse(RhPondTask.callAndWait(ctx, API_CH_QUERY, "1.0", body, "chq", 8000L));
          if (o != null && hasSuccess(o) && o.optJSONObject("data") != null) {
             JSONObject dchq = o.optJSONObject("data");
@@ -609,7 +620,7 @@ public final class RhCoinTask {
 
    /** 渠道清单里单个任务当前的 taskStatus；查询失败返回 null */
    private static String channelTaskStatus(Context ctx, String taskId) {
-      JSONObject cho = parse(RhPondTask.callAndWait(ctx, API_CH_QUERY, "1.0", baseBody().toString(), "chq2", 8000L));
+      JSONObject cho = parse(RhPondTask.callAndWait(ctx, API_CH_QUERY, "1.0", taskBody().toString(), "chq2", 8000L));
       if (cho != null && hasSuccess(cho) && cho.optJSONObject("data") != null) {
          JSONObject d2 = cho.optJSONObject("data");
          // P1-D：状态复核响应同样收割（顺带补索引）
@@ -733,6 +744,61 @@ public final class RhCoinTask {
          RhFileLog.write("[coin] award " + taskId + " err: " + t);
       }
       return -1;
+   }
+
+   /**
+    * 带任务上下文的领奖：v1.5.77（2026-12-01 真机实证）。
+    * channel_click 类任务没有 appkey，但 award 必须与任务同源——
+    * 实测 award{taskId,taskScene,activityId,taskStage,taskPeriod,taskBusinessDate,
+    * taskPeriodType,taskProtocolVersion:2} 回 awarded=true/rewardAmount=100；
+    * 只带 taskId 时服务端按默认场景匹配，分层任务可能匹配不到同一条。
+    */
+   private static int awardChannel(Context ctx, JSONObject task, String taskId,
+                                   String appkey, String scene) {
+      try {
+         JSONObject ab = baseBody();
+         ab.put("taskId", taskId);
+         ab.put("taskScene", scene == null || scene.length() == 0 ? "GAME_CHANNEL" : scene);
+         if (appkey != null && appkey.length() > 0) ab.put("appkey", appkey);
+         copyLayer(ab, task);
+         JSONObject ao = parse(RhPondTask.callAndWait(ctx, API_CH_AWARD, "1.0", ab.toString(), "cha", 6000L));
+         if (ao != null && hasSuccess(ao)) {
+            JSONObject ad = ao.optJSONObject("data");
+            if (ad != null && ad.optBoolean("awarded", true)) {
+               return parseInt(ad.optString("rewardAmount", "0"), 0);
+            }
+         }
+      } catch (Throwable t) {
+         RhFileLog.write("[coin] award2 " + taskId + " err: " + t);
+      }
+      return -1;
+   }
+
+   /**
+    * v2 分层任务字段透传（2026-12-01 真机实证）：
+    *   有 activityId → 带 activityId + taskProtocolVersion（channel_click 实证形态，
+    *     award{taskId,taskScene,activityId,taskProtocolVersion:2} 回 awarded=true/rewardAmount=100）；
+    *   有 taskStage → 再带 taskStage/taskPeriod/taskBusinessDate/taskPeriodType，
+    *     缺任一服务端回 TASK_LAYER_UNAVAILABLE::分层任务暂不可用。
+    * 两者都没有的 v1 任务原样不动，避免改变老链路匹配结果。
+    */
+   private static void copyLayer(JSONObject to, JSONObject task) {
+      if (to == null || task == null) return;
+      String act = task.optString("activityId", "");
+      if (act.length() == 0) return; // v1 任务：不带分层字段
+      try {
+         to.put("activityId", act);
+         String stage = task.optString("taskStage", "");
+         if (stage.length() > 0) {
+            String[] keys = {"taskStage", "taskPeriod", "taskBusinessDate", "taskPeriodType"};
+            for (String k : keys) {
+               String v = task.optString(k, "");
+               if (v.length() > 0) to.put(k, v);
+            }
+         }
+         to.put("taskProtocolVersion", 2);
+      } catch (Throwable ignored) {
+      }
    }
 
    /* ================= 游戏中心签到 ================= */
@@ -1042,7 +1108,7 @@ public final class RhCoinTask {
          sleep(1500L);
 
          // 复核：任务转 AWARD 才发奖
-         JSONObject cho = parse(RhPondTask.callAndWait(ctx, API_CH_QUERY, "1.0", baseBody().toString(), "chq2", 8000L));
+         JSONObject cho = parse(RhPondTask.callAndWait(ctx, API_CH_QUERY, "1.0", taskBody().toString(), "chq2", 8000L));
          String st = null;
          if (cho != null && hasSuccess(cho) && cho.optJSONObject("data") != null) {
             JSONArray ts = cho.optJSONObject("data").optJSONArray("tasks");
@@ -1221,6 +1287,33 @@ public final class RhCoinTask {
       } catch (Throwable t) {
       }
       return o;
+   }
+
+   /**
+    * 游戏任务链路统一请求体（v1.5.77，2026-12-01 真机对比实证）：
+    * baseBody + taskProtocolVersion=2。
+    * 不带这个字段时服务端按 v1 语义回单层任务——「消了还想消 / 夜市消不停」的
+    * 分层任务（消除20次 stage1 → 消除30次 stage2 → 玩1关 stage3）整条链都不下发，
+    * 模块只能看到旧的「玩1关」；带上之后三层的 taskId/进度字段才可见。
+    * play.ad.* / 红包 / 签到接口不吃这个参数，所以只在渠道任务链路用。
+    */
+   static JSONObject taskBody() {
+      JSONObject o = baseBody();
+      try {
+         o.put("taskProtocolVersion", 2);
+      } catch (Throwable ignored) {
+      }
+      return o;
+   }
+
+   /** 任务自身携带的 appkey：只认 game.appkey / 顶层 appkey，不做索引兜底——
+    *  channel_click 没有 appkey，索引兜底会塞进不相干的渠道 appkey（2026-12-01 实证）。 */
+   private static String appkeyOf(JSONObject t) {
+      if (t == null) return "";
+      JSONObject g = t.optJSONObject("game");
+      String ak = g != null ? g.optString("appkey", "") : "";
+      if (ak.length() == 0) ak = t.optString("appkey", "");
+      return ak;
    }
 
    private static String taskLabel(JSONObject t) {

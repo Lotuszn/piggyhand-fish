@@ -1,6 +1,6 @@
 {
-  "latest": "1.5.76",
+  "latest": "1.5.77",
   "url": "https://github.com/Lotuszn/piggyhand-fish/releases/latest",
   "cnUrl": "https://drive.uc.cn/s/df475a5e0ad94",
-  "notes": "v1.5.76（上一发行版 v1.5.75）就一件事：把「自动领红包」里的电商类任务从「拉起页面换 token」改成纯协议，闲鱼不再自己跳到浏览页。一、电商类（搜一搜、逛商城 15s / 20s）新链路：ad.query 现取一次性 token → ad.event.query 预检（used=true 就换一把）→ 等够服务端要求的浏览时长 → ad.event.push 只发四字段上报 → scene.award 领红包。代码里已经没有 startActivity，也没有 deep link 兜底，起页链路整条删掉。二、上报失败自动重推：服务端有对账窗口，首次上报可能回 FAIL_BIZ_SERVER_ERROR，30 秒后用同一 token 重推就过，按 30 秒间隔推最多 4 次。三、状态判定改轮询：推完不再拿一次查询结果当结论，改为轮询最多 15 秒等服务端状态翻转；翻不过来先试领一次，领不到记「跳过」而不是「失败」，不会对同一 token 反复重打。看视频类、签到浏览类、自动开红包、循环任务做满 3 次、凭证存私有目录、日志脱敏，全部沿用上一版。覆盖安装即可，签名未变，LSPosed 勾选状态保留。"
+  "notes": "v1.5.77（上一发行版 v1.5.76）改的是「做任务赚游戏币」的渠道任务，三件事。一、查任务带上服务端协议版本 taskProtocolVersion=2：不带这个字段，闲鱼只回单层老任务，「消了还想消 / 夜市消不停」的分层任务整条链都看不到；带上之后才下发 消除20次(stage1) → 消除30次(stage2) → 玩1关(stage3)。二、「去闲鱼币频道逛一逛」换接口：原来那套 revisit 三个 sourceId 轮询 + WebView 埋点链全删，改成 channel.complete 单发（只带 reportId + taskId），服务端按 taskId 幂等，首发没回就重发一次，命中后直接 task.award。实测点一次入口就 AWARD，不用停留、不用滚动、不用起页面。三、分层任务字段透传 + 连推：detail / complete / award 统一带 activityId、taskStage、taskPeriod、taskBusinessDate、taskPeriodType，缺一个服务端回 TASK_LAYER_UNAVAILABLE；一轮最多推 3 层，每层做完重拉清单继续下一层，没有新增领奖就退出，不空转。其余（自动领红包、自动开红包、看视频、循环任务做满、凭证存私有目录、日志脱敏）与 1.5.76 一致。覆盖安装即可，签名未变，LSPosed 勾选状态保留。"
 }
